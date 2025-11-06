@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flappy — HTML5 (Sprite-ready)</title>
+  <style>
+    :root {
+      --bg-top: #7ec8ff;
+      --bg-bottom: #cfefff;
+      --ground: #7a5b3a;
+      --grass: #9be26c;
+      --pipe: #53d769;
+      --pipe-dark: #35b34e;
+      --shadow: rgba(0,0,0,.18);
+      --text: #0b243b;
+      --accent: #2b90ff;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom)); font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, "Helvetica Neue", Arial, "Noto Sans", sans-serif; color: var(--text); overscroll-behavior: none; }
+    #wrap { height: 100%; display: grid; place-items: center; padding: 12px; }
+    #game { width: 100%; height: auto; display: block; border-radius: 18px; box-shadow: 0 10px 30px var(--shadow), inset 0 1px 0 rgba(255,255,255,.6); background: transparent; outline: none; }
+    .hud { position: fixed; left: 0; right: 0; top: 0; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 10px 12px; pointer-events: none; user-select: none; font-weight: 700; text-shadow: 0 2px 0 rgba(255,255,255,.6); }
+    .pill { background: rgba(255,255,255,.7); border: 1px solid rgba(0,0,0,.06); box-shadow: 0 6px 18px var(--shadow); padding: 8px 12px; border-radius: 999px; display: inline-flex; align-items: center; gap: 8px; }
+    .controls { position: fixed; bottom: 14px; left: 0; right: 0; display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; pointer-events: none; }
+    .controls .pill { pointer-events: auto; cursor: pointer; }
+    .btn { font-weight: 700; }
+    .muted { opacity: .6; }
+    .footer-note { position: fixed; bottom: 14px; right: 14px; font-size: 12px; opacity: .85; background: rgba(255,255,255,.6); padding: 6px 10px; border-radius: 10px; border:1px solid rgba(0,0,0,.05); user-select: none; }
+    input[type=file] { display:none; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="540" height="960" tabindex="0" aria-label="Flappy Bird clone"></canvas>
+  </div>
+
+  <div class="hud">
+    <div class="pill" id="scorePill">Score: <span id="score">0</span></div>
+    <div class="pill">Best: <span id="best">0</span></div>
+  </div>
+
+  <div class="controls">
+    <div class="pill btn" id="tapBtn">Tap / Space to flap</div>
+    <div class="pill btn" id="pauseBtn">Pause (P)</div>
+    <div class="pill btn" id="muteBtn">Sound</div>
+    <label class="pill btn" for="spriteInput">Change Sprite</label>
+    <input id="spriteInput" type="file" accept="image/*" />
+  </div>
+
+  <div class="footer-note">R to restart • M to mute • P to pause • Use "Change Sprite" to load your image (saved locally)</div>
+
+  <script>
+  (() => {
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    // === Responsive Canvas (fills screen while keeping 9:16) ===
+    function resizeCanvas() {
+      const ar = 9/16; // target aspect
+      let w = window.innerWidth - 24; // page padding
+      let h = window.innerHeight - 24; // page padding
+      if (w / h > ar) { w = Math.floor(h * ar); } else { h = Math.floor(w / ar); }
+      canvas.width = w; canvas.height = h;
+    }
+    window.addEventListener('resize', resizeCanvas); resizeCanvas();
+
+    // Simple PRNG
+    let seed = Date.now() % 2147483647; function rand() { seed = (seed * 48271) % 2147483647; return seed / 2147483647; }
+
+    // Audio (WebAudio minimalist)
+    const AudioKit = (() => {
+      const Ctx = window.AudioContext || window.webkitAudioContext; const actx = Ctx ? new Ctx() : null; let muted = false;
+      function beep(type = 'sine', freq = 440, dur = 0.06, gain = 0.08) { if (!actx || muted) return; const t0 = actx.currentTime; const osc = actx.createOscillator(); const g = actx.createGain(); osc.type = type; osc.frequency.value = freq; g.gain.value = 0; g.gain.linearRampToValueAtTime(gain, t0 + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur); osc.connect(g).connect(actx.destination); osc.start(t0); osc.stop(t0 + dur); }
+      return { toggle() { muted = !muted; return muted; }, isMuted() { return muted; }, flap() { beep('square', 650, 0.08, 0.12); }, point() { beep('triangle', 880, 0.07, 0.1); }, hit() { beep('sawtooth', 120, 0.2, 0.2); } };
+    })();
+
+    // DOM HUD
+    const scoreEl = document.getElementById('score');
+    const bestEl = document.getElementById('best');
+    const pauseBtn = document.getElementById('pauseBtn');
+    const muteBtn = document.getElementById('muteBtn');
+    const tapBtn = document.getElementById('tapBtn');
+    const spriteInput = document.getElementById('spriteInput');
+
+    const storageKeyBest = 'flappy-best-v3';
+    const storageKeySprite = 'flappy-sprite-v1';
+    let best = Number(localStorage.getItem(storageKeyBest) || 0); bestEl.textContent = best;
+
+    // Game constants (scale-invariant)
+    const G = 1800; // px/s^2 gravity
+    const FLAP = -560; // px/s impulse
+    const PIPE_SPEED = 180; // px/s
+    const PIPE_GAP = 210; // gap size
+    const PIPE_SPACING = 280; // horizontal spacing
+    const BIRD_X_RATIO = 0.26; // as fraction of width
+    const GROUND_H_RATIO = 0.125; // as fraction of height
+
+    function groundH() { return Math.max(100, Math.floor(canvas.height * GROUND_H_RATIO)); }
+    function birdX() { return Math.floor(canvas.width * BIRD_X_RATIO); }
+
+    // State
+    const STATE = { MENU: 0, PLAY: 1, PAUSE: 2, DEAD: 3 };
+    let gameState = STATE.MENU;
+
+    const bird = { x: 0, y: 0, r: 18, vy: 0, rot: 0 };
+    let pipes = []; let pipeTimer = 0; let score = 0;
+
+    // === Sprite support (with rotation) ===
+    const sprite = new Image();
+    let spriteLoaded = false;
+    // Try load saved sprite from localStorage
+    (function () {
+      const saved = localStorage.getItem(storageKeySprite);
+      if (saved) { sprite.src = saved; } else { spriteLoaded = false; }
+    })();
+    sprite.onload = () => { spriteLoaded = true; };
+    sprite.onerror = () => { spriteLoaded = false; };
+
+    spriteInput.addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0]; if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => { const dataUrl = reader.result; try { localStorage.setItem(storageKeySprite, dataUrl); } catch(_){} sprite.src = dataUrl; spriteLoaded = true; };
+      reader.readAsDataURL(file);
+    });
+
+    function reset() {
+      gameState = STATE.MENU; score = 0; scoreEl.textContent = score; pipes = []; pipeTimer = 0;
+      bird.x = birdX(); bird.y = Math.floor(canvas.height * 0.44); bird.vy = 0; bird.rot = 0; bird.r = Math.max(14, Math.floor(canvas.height * 0.018));
+    }
+
+    function spawnPipe() {
+      const GROUND_H = groundH();
+      const minTop = 80; const maxTop = canvas.height - GROUND_H - (PIPE_GAP + 80);
+      const top = minTop + rand() * (maxTop - minTop);
+      pipes.push({ x: canvas.width + 30, top, passed: false });
+    }
+
+    function flap() {
+      if (gameState === STATE.MENU) gameState = STATE.PLAY;
+      if (gameState === STATE.PLAY) { bird.vy = FLAP; AudioKit.flap(); }
+      if (gameState === STATE.DEAD) { reset(); }
+    }
+
+    // Input
+    canvas.addEventListener('pointerdown', e => { e.preventDefault(); flap(); canvas.focus(); });
+    window.addEventListener('keydown', e => {
+      if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); flap(); }
+      if (e.code === 'KeyR') { e.preventDefault(); reset(); }
+      if (e.code === 'KeyP') { e.preventDefault(); togglePause(); }
+      if (e.code === 'KeyM') { e.preventDefault(); setMute(AudioKit.toggle()); }
+    });
+    tapBtn.addEventListener('click', flap);
+    pauseBtn.addEventListener('click', () => togglePause());
+    muteBtn.addEventListener('click', () => setMute(AudioKit.toggle()));
+
+    function togglePause() { if (gameState === STATE.PLAY) gameState = STATE.PAUSE; else if (gameState === STATE.PAUSE) gameState = STATE.PLAY; }
+    function setMute(isMuted) { muteBtn.textContent = isMuted ? 'Muted' : 'Sound'; muteBtn.classList.toggle('muted', isMuted); }
+
+    // Drawing helpers
+    function drawBackground(dt, t) {
+      const w = canvas.width, h = canvas.height; const GROUND_H = groundH();
+      ctx.clearRect(0,0,w,h);
+      // Clouds
+      const cloudCount = 6;
+      for (let i=0;i<cloudCount;i++) { const speed = 12 + i*6; const x = (w - ((t*speed) % (w + 200))) + i*120; const y = 60 + (i%3)*40; ctx.fillStyle = 'rgba(255,255,255,.85)'; roundedRect(x % (w+200) - 100, y, 120, 40, 18); }
+      // Far hills
+      ctx.fillStyle = '#9bd1ff'; ctx.beginPath(); ctx.moveTo(0, h - GROUND_H - 80); ctx.quadraticCurveTo(w*0.25, h - GROUND_H - 140, w*0.5, h - GROUND_H - 80); ctx.quadraticCurveTo(w*0.75, h - GROUND_H - 20, w, h - GROUND_H - 80); ctx.lineTo(w, h - GROUND_H); ctx.lineTo(0, h - GROUND_H); ctx.closePath(); ctx.fill();
+      // Ground
+      ctx.fillStyle = 'rgba(0,0,0,.06)'; ctx.fillRect(0, h - GROUND_H - 8, w, 8); ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--grass') || '#9be26c'; ctx.fillRect(0, h - GROUND_H, w, 10); ctx.fillStyle = 'var(--ground)'; ctx.fillRect(0, h - GROUND_H + 10, w, GROUND_H - 10);
+      // Moving ground stripes
+      const stripeW = 36, offset = (t*PIPE_SPEED*0.6) % stripeW; ctx.fillStyle = 'rgba(0,0,0,.07)'; for (let x=-stripeW; x<w+stripeW; x+=stripeW) { ctx.fillRect(Math.floor(x - offset), h - 40, 18, 8); }
+    }
+
+    function roundedRect(x,y,w,h,r) { ctx.beginPath(); ctx.moveTo(x+r, y); ctx.arcTo(x+w, y, x+w, y+h, r); ctx.arcTo(x+w, y+h, x, y+h, r); ctx.arcTo(x, y+h, x, y, r); ctx.arcTo(x, y, x+w, y, r); ctx.closePath(); ctx.fill(); }
+
+    function drawBird() {
+      const {x,y,r} = bird; ctx.save(); ctx.translate(x, y); ctx.rotate(bird.rot);
+      if (spriteLoaded) {
+        // Draw the user-provided sprite, square fit.
+        const s = r * 2.4; // slight bigger than body
+        ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(sprite, -s/2, -s/2, s, s);
+      } else {
+        // Fallback vector bird
+        ctx.fillStyle = '#ffd85a'; roundedRect(-r*1.1, -r*0.8, r*2.2, r*1.6, r*0.6);
+        ctx.fillStyle = '#f3b94d'; roundedRect(-r*0.2, -r*0.4, r*0.9, r*0.8, r*0.4);
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(r*0.4, -r*0.2, r*0.35, 0, Math.PI*2); ctx.fill(); ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(r*0.55, -r*0.2, r*0.14, 0, Math.PI*2); ctx.fill(); ctx.fillStyle = '#ff8c42'; roundedRect(r*0.7, -r*0.05, r*0.9, r*0.28, r*0.14);
+      }
+      ctx.restore();
+    }
+
+    function drawPipes(dt, t) {
+      const w = 70; const lip = 10; const capH = 24; const GROUND_H = groundH();
+      for (const p of pipes) {
+        const x = Math.floor(p.x);
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--pipe') || '#53d769';
+        roundedRect(x, -2, w, p.top+2, 10);
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--pipe-dark') || '#35b34e';
+        roundedRect(x - lip, p.top - capH, w + lip*2, capH, 10);
+        const bottomY = p.top + PIPE_GAP;
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--pipe') || '#53d769';
+        roundedRect(x, bottomY, w, canvas.height - GROUND_H - bottomY + 2, 10);
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--pipe-dark') || '#35b34e';
+        roundedRect(x - lip, bottomY, w + lip*2, capH, 10);
+      }
+    }
+
+    function circleRectCollide(cx, cy, r, rx, ry, rw, rh) { const nx = Math.max(rx, Math.min(cx, rx + rw)); const ny = Math.max(ry, Math.min(cy, ry + rh)); const dx = cx - nx, dy = cy - ny; return (dx*dx + dy*dy) <= r*r; }
+
+    // Main loop
+    let last = performance.now(); let t = 0;
+    function frame(now) {
+      const dt = Math.min(0.032, (now - last) / 1000); last = now; t += dt;
+      if (gameState === STATE.PLAY) {
+        bird.vy += G * dt; bird.y += bird.vy * dt; bird.rot = Math.atan2(bird.vy, 420) * 0.9;
+        pipeTimer += dt; if (pipeTimer >= PIPE_SPACING / PIPE_SPEED) { pipeTimer = 0; spawnPipe(); }
+        for (const p of pipes) p.x -= PIPE_SPEED * dt; while (pipes.length && pipes[0].x < -100) pipes.shift();
+        for (const p of pipes) {
+          const w = 70; const gapY = p.top; const bottomY = p.top + PIPE_GAP; const GROUND_H = groundH();
+          if (!p.passed && p.x + w < bird.x - bird.r) { p.passed = true; score++; scoreEl.textContent = score; AudioKit.point(); if (score > best) { best = score; bestEl.textContent = best; localStorage.setItem(storageKeyBest, best); } }
+          if (circleRectCollide(bird.x, bird.y, bird.r, p.x, -2, w, gapY+2) || circleRectCollide(bird.x, bird.y, bird.r, p.x, bottomY, w, canvas.height - GROUND_H - bottomY + 2)) { die(); }
+        }
+        if (bird.y + bird.r > canvas.height - groundH()) die();
+        if (bird.y - bird.r < 0) { bird.y = bird.r; bird.vy = 0; }
+      }
+      drawBackground(dt, t); drawPipes(dt, t); drawBird();
+      if (gameState === STATE.MENU) drawCenterText('Tap / Space to Flap', 'Best: ' + best + '  •  M to mute  •  Use "Change Sprite"');
+      if (gameState === STATE.PAUSE) drawCenterText('Paused', 'Press P to resume');
+      if (gameState === STATE.DEAD) drawCenterText('Game Over', 'R to restart');
+      requestAnimationFrame(frame);
+    }
+
+    function drawCenterText(title, subtitle) { ctx.save(); ctx.textAlign = 'center'; ctx.font = 'bold 44px system-ui, sans-serif'; ctx.fillStyle = 'rgba(255,255,255,.9)'; const y = canvas.height * 0.33; ctx.fillText(title, canvas.width/2 + 2, y + 2); ctx.fillStyle = '#0b243b'; ctx.fillText(title, canvas.width/2, y); ctx.font = '600 20px system-ui, sans-serif'; ctx.fillStyle = 'rgba(0,0,0,.65)'; ctx.fillText(subtitle, canvas.width/2, y + 40); ctx.restore(); }
+
+    function die() { if (gameState !== STATE.PLAY) return; gameState = STATE.DEAD; AudioKit.hit(); }
+
+    // Recompute layout-dependent params on resize
+    window.addEventListener('resize', reset);
+
+    reset(); requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>
